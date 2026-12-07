@@ -56,6 +56,7 @@ namespace MonitorBrightness
         {
             _controller = new DisplayController();
             _controller.ErrorOccurred += OnControllerError;
+            _controller.ExternalBrightnessChanged += OnExternalBrightnessChanged;
 
             _appIcon = CreateSunIcon(32);
             _toolTip = new ToolTip();
@@ -181,6 +182,9 @@ namespace MonitorBrightness
             {
                 _autoHideOnBlur = true;
                 UpdateAutoHideVisuals();
+                // Ensure the window handle exists while hidden so single-instance messages and WMI sync work immediately.
+                IntPtr ensureHandle = Handle;
+                if (ensureHandle == IntPtr.Zero) { }
             }
         }
 
@@ -207,6 +211,12 @@ namespace MonitorBrightness
             {
                 e.Graphics.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
             }
+        }
+
+        protected override void OnActivated(EventArgs e)
+        {
+            base.OnActivated(e);
+            _controller.SyncAllBrightnessAsync();
         }
 
         protected override void OnDeactivate(EventArgs e)
@@ -505,6 +515,34 @@ namespace MonitorBrightness
             _controller.SetBrightnessAsync(sourceRow.Device.Id, newPercent);
         }
 
+        private void OnExternalBrightnessChanged(string monitorId, int newPercent)
+        {
+            if (IsDisposed || !IsHandleCreated) return;
+            try
+            {
+                BeginInvoke(new Action(() => ApplyExternalBrightnessToRow(monitorId, newPercent)));
+            }
+            catch
+            {
+            }
+        }
+
+        private void ApplyExternalBrightnessToRow(string monitorId, int newPercent)
+        {
+            for (int i = 0; i < _rows.Count; i++)
+            {
+                MonitorRowControls row = _rows[i];
+                if (row.Device.Id == monitorId)
+                {
+                    if (row.Slider.IsDragging) return;
+                    row.Device.CurrentPercent = newPercent;
+                    row.Slider.Value = newPercent;
+                    row.PercentLabel.Text = newPercent + "%";
+                    break;
+                }
+            }
+        }
+
         private void OnControllerError(string monitorId, string message)
         {
             if (IsDisposed) return;
@@ -566,6 +604,17 @@ namespace MonitorBrightness
         {
             _allowInitialShow = true;
             ShowInTaskbar = true;
+
+            for (int i = 0; i < _rows.Count; i++)
+            {
+                MonitorRowControls row = _rows[i];
+                if (!row.Slider.IsDragging)
+                {
+                    row.Slider.Value = row.Device.CurrentPercent;
+                    row.PercentLabel.Text = row.Device.CurrentPercent + "%";
+                }
+            }
+
             if (!Visible)
             {
                 if (!_hasBeenPositioned) PositionNearTaskbar();
@@ -577,6 +626,7 @@ namespace MonitorBrightness
             }
             Activate();
             BringToFront();
+            _controller.SyncAllBrightnessAsync();
         }
 
         private void HideToTray()
@@ -671,7 +721,7 @@ namespace MonitorBrightness
                     if (key == null) return;
                     if (enable)
                     {
-                        key.SetValue(StartupValueName, string.Format("\"{0}\"", Application.ExecutablePath));
+                        key.SetValue(StartupValueName, string.Format("\"{0}\" --tray", Application.ExecutablePath));
                     }
                     else
                     {

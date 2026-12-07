@@ -13,6 +13,11 @@ namespace MonitorBrightness
 
         public event EventHandler ValueChanged;
 
+        public bool IsDragging
+        {
+            get { return _dragging; }
+        }
+
         public int Value
         {
             get { return _value; }

@@ -50,16 +50,21 @@ namespace MonitorBrightness
     {
         private const byte VcpBrightness = 0x10;
         private const uint MonitorInfoPrimary = 0x00000001;
+        private static readonly long LocalEchoSuppressTicks = TimeSpan.FromMilliseconds(450).Ticks;
 
         private readonly object _sync = new object();
         private readonly List<MonitorDevice> _monitors = new List<MonitorDevice>();
         private readonly List<PHYSICAL_MONITOR[]> _ownedArrays = new List<PHYSICAL_MONITOR[]>();
         private readonly Dictionary<string, int> _pendingTargets = new Dictionary<string, int>();
+        private readonly Dictionary<string, long> _lastLocalWriteTicks = new Dictionary<string, long>();
         private readonly AutoResetEvent _workSignal = new AutoResetEvent(false);
         private readonly Thread _workerThread;
+        private ManagementEventWatcher _wmiWatcher;
+        private volatile bool _syncRequested;
         private volatile bool _disposed;
 
         public event Action<string, string> ErrorOccurred;
+        public event Action<string, int> ExternalBrightnessChanged;
 
         public DisplayController()
         {
@@ -69,6 +74,7 @@ namespace MonitorBrightness
                 IsBackground = true
             };
             _workerThread.Start();
+            StartWmiBrightnessWatcher();
         }
 
         public List<MonitorDevice> RefreshMonitors()
@@ -228,7 +234,15 @@ namespace MonitorBrightness
                     }
                 }
                 _pendingTargets[monitorId] = percent;
+                _lastLocalWriteTicks[monitorId] = DateTime.UtcNow.Ticks;
             }
+            _workSignal.Set();
+        }
+
+        public void SyncAllBrightnessAsync()
+        {
+            if (_disposed) return;
+            _syncRequested = true;
             _workSignal.Set();
         }
 
@@ -247,6 +261,7 @@ namespace MonitorBrightness
                         break;
                     }
                 }
+                _lastLocalWriteTicks[monitorId] = DateTime.UtcNow.Ticks;
             }
             if (dev == null) return false;
             return ApplyBrightness(dev, percent);
@@ -285,6 +300,7 @@ namespace MonitorBrightness
                                     break;
                                 }
                             }
+                            _lastLocalWriteTicks[nextJob.Value.Key] = DateTime.UtcNow.Ticks;
                         }
                     }
 
@@ -296,6 +312,10 @@ namespace MonitorBrightness
                     if (targetMonitor != null)
                     {
                         bool ok = ApplyBrightness(targetMonitor, nextJob.Value.Value);
+                        lock (_sync)
+                        {
+                            _lastLocalWriteTicks[targetMonitor.Id] = DateTime.UtcNow.Ticks;
+                        }
                         if (!ok && !_disposed)
                         {
                             // Retry once after brief DDC/CI bus settle delay.
@@ -312,6 +332,164 @@ namespace MonitorBrightness
                         }
                     }
                 }
+
+                if (_syncRequested && !_disposed)
+                {
+                    _syncRequested = false;
+                    PerformBrightnessSync();
+                }
+            }
+        }
+
+        private void PerformBrightnessSync()
+        {
+            List<MonitorDevice> snapshot;
+            lock (_sync)
+            {
+                snapshot = new List<MonitorDevice>(_monitors);
+            }
+
+            List<WmiMonitorInfo> wmiList = null;
+            for (int i = 0; i < snapshot.Count; i++)
+            {
+                if (_disposed) return;
+                MonitorDevice dev = snapshot[i];
+
+                lock (_sync)
+                {
+                    long lastTick;
+                    if (_pendingTargets.ContainsKey(dev.Id) ||
+                        (_lastLocalWriteTicks.TryGetValue(dev.Id, out lastTick) &&
+                         DateTime.UtcNow.Ticks - lastTick < LocalEchoSuppressTicks))
+                    {
+                        continue;
+                    }
+                }
+
+                int? actualPercent = null;
+                if (dev.Backend == ControlBackend.WmiInternal)
+                {
+                    if (wmiList == null)
+                    {
+                        wmiList = QueryWmiBrightness();
+                    }
+                    for (int j = 0; j < wmiList.Count; j++)
+                    {
+                        if (string.Equals(wmiList[j].InstanceName, dev.WmiInstanceName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            actualPercent = wmiList[j].CurrentBrightness;
+                            break;
+                        }
+                    }
+                }
+                else if (dev.Backend == ControlBackend.DdcCi)
+                {
+                    uint minB, curB, maxB;
+                    if (GetMonitorBrightness(dev.PhysicalHandle, out minB, out curB, out maxB) && maxB > minB)
+                    {
+                        actualPercent = ToPercent(curB, minB, maxB);
+                    }
+                }
+                else if (dev.Backend == ControlBackend.DdcCiVcp)
+                {
+                    uint vcpType, curB, maxB;
+                    if (GetVCPFeatureAndVCPFeatureReply(dev.PhysicalHandle, VcpBrightness, out vcpType, out curB, out maxB) && maxB > 0)
+                    {
+                        actualPercent = ToPercent(curB, 0, maxB);
+                    }
+                }
+
+                if (actualPercent.HasValue)
+                {
+                    bool changed = false;
+                    lock (_sync)
+                    {
+                        if (dev.CurrentPercent != actualPercent.Value && !_pendingTargets.ContainsKey(dev.Id))
+                        {
+                            dev.CurrentPercent = actualPercent.Value;
+                            changed = true;
+                        }
+                    }
+                    if (changed)
+                    {
+                        var handler = ExternalBrightnessChanged;
+                        if (handler != null)
+                        {
+                            handler(dev.Id, actualPercent.Value);
+                        }
+                    }
+                }
+            }
+        }
+
+        private void StartWmiBrightnessWatcher()
+        {
+            try
+            {
+                _wmiWatcher = new ManagementEventWatcher("root\\wmi", "SELECT * FROM WmiMonitorBrightnessEvent");
+                _wmiWatcher.EventArrived += OnWmiBrightnessEventArrived;
+                _wmiWatcher.Start();
+            }
+            catch
+            {
+                // WMI event watching unavailable or restricted; manual sync still works.
+                if (_wmiWatcher != null)
+                {
+                    try { _wmiWatcher.Dispose(); } catch { }
+                    _wmiWatcher = null;
+                }
+            }
+        }
+
+        private void OnWmiBrightnessEventArrived(object sender, EventArrivedEventArgs e)
+        {
+            if (_disposed) return;
+            try
+            {
+                string inst = Convert.ToString(e.NewEvent["InstanceName"]) ?? "";
+                int newPercent = ClampPercent(Convert.ToInt32(e.NewEvent["Brightness"]));
+
+                string matchedId = null;
+                bool changed = false;
+                lock (_sync)
+                {
+                    for (int i = 0; i < _monitors.Count; i++)
+                    {
+                        MonitorDevice dev = _monitors[i];
+                        if (dev.Backend != ControlBackend.WmiInternal) continue;
+                        if (string.Equals(dev.WmiInstanceName, inst, StringComparison.OrdinalIgnoreCase) ||
+                            inst.IndexOf(dev.WmiInstanceName, StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            long lastTick;
+                            if (_pendingTargets.ContainsKey(dev.Id) ||
+                                (_lastLocalWriteTicks.TryGetValue(dev.Id, out lastTick) &&
+                                 DateTime.UtcNow.Ticks - lastTick < LocalEchoSuppressTicks))
+                            {
+                                return;
+                            }
+
+                            matchedId = dev.Id;
+                            if (dev.CurrentPercent != newPercent)
+                            {
+                                dev.CurrentPercent = newPercent;
+                                changed = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                if (changed && matchedId != null)
+                {
+                    var handler = ExternalBrightnessChanged;
+                    if (handler != null)
+                    {
+                        handler(matchedId, newPercent);
+                    }
+                }
+            }
+            catch
+            {
             }
         }
 
@@ -492,6 +670,19 @@ namespace MonitorBrightness
         {
             if (_disposed) return;
             _disposed = true;
+            if (_wmiWatcher != null)
+            {
+                try
+                {
+                    _wmiWatcher.EventArrived -= OnWmiBrightnessEventArrived;
+                    _wmiWatcher.Stop();
+                    _wmiWatcher.Dispose();
+                }
+                catch
+                {
+                }
+                _wmiWatcher = null;
+            }
             _workSignal.Set();
             try
             {

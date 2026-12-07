@@ -10,8 +10,8 @@ A lightweight, zero-dependency Windows desktop utility (~47 KB) for adjusting th
   - Left-click the tray icon to toggle the brightness panel above the taskbar.
   - Scroll the mouse wheel over any slider for ±5% steps, or use arrow keys (±2%, or ±5% with `Shift`).
   - **Pin / Auto** toggle to either keep the window open or auto-hide when clicking outside.
-  - **Start with Windows** option in the tray right-click menu.
-  - Auto-refreshes display handles on display configuration changes and system wake from sleep.
+  - **Start with Windows** option in the tray right-click menu (launches silently in the tray with `--tray`).
+  - Automatically syncs with Windows internal display brightness changes (`WmiMonitorBrightnessEvent`) and refreshes display handles on display changes or wake from sleep.
 - **Single-instance**: Launching the app while it's already running brings the existing window forward instead of opening duplicates.
 
 ## Usage
